@@ -1,3 +1,27 @@
+*   Add `type_map_cache_fetcher` to `PostgreSQLAdapter` to allow caching of
+    catalog queries on connection initialization.
+
+    Rails queries `pg_type` and `pg_range` on every connection checkout to
+    build its internal type map. On PostgreSQL-compatible distributed databases
+    (e.g. YugabyteDB, CockroachDB) these catalog queries may route to a
+    dedicated metadata node, adding latency and potential contention.
+
+    Applications can now register a callable that intercepts the fetch and
+    returns cached data:
+
+    ```ruby
+    ActiveRecord::ConnectionAdapters::PostgreSQLAdapter.type_map_cache_fetcher =
+      ->(adapter, &fetch) {
+        key = "pg_type_map/#{Rails.application.config.cache_version}"
+        Rails.cache.fetch(key, expires_in: 1.day) { fetch.call }
+      }
+    ```
+
+    The cache key should change whenever the database schema changes (e.g. include
+    a deploy revision) to avoid serving stale type data after migrations.
+
+    *Martin Larochelle*
+
 *   Avoid issuing a `ROLLBACK` statement following `TransactionRollbackError` during `COMMIT`.
 
     This prevents the unnecessary "WARNING: there is no transaction in progress" log spilled to stderr directly from libpq.

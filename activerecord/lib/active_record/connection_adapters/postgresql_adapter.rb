@@ -794,6 +794,38 @@ module ActiveRecord
         def clear_type_mapping_callbacks! # :nodoc:
           @@type_mapping_callbacks = [] if defined?(@@type_mapping_callbacks)
         end
+
+        # Registers a callable to intercept the fetching of PostgreSQL catalog data
+        # during connection initialization.
+        #
+        # On every connection checkout, Rails queries +pg_type+ and +pg_range+ to
+        # build its internal type map. This hook allows applications to cache those
+        # results and serve them without querying the database — useful when using
+        # PostgreSQL-compatible distributed databases (YugabyteDB, CockroachDB, etc.)
+        # where system catalog queries may route to a dedicated metadata node,
+        # incurring extra latency or causing contention.
+        #
+        # The callable receives the adapter instance and a block. The block fetches
+        # fresh data from the database and returns it as an array of row hashes
+        # (string keys, string values). The callable may return cached data instead
+        # of calling the block.
+        #
+        # The cache key should include something that changes when the database schema
+        # changes (e.g. a deploy revision or +Rails.application.config.cache_version+)
+        # to avoid serving stale type data after migrations.
+        #
+        #   PostgreSQLAdapter.type_map_cache_fetcher = ->(adapter, &fetch) {
+        #     key = "pg_type_map/#{Rails.application.config.cache_version}"
+        #     Rails.cache.fetch(key, expires_in: 1.day) { fetch.call }
+        #   }
+        #
+        def type_map_cache_fetcher=(callable)
+          @type_map_cache_fetcher = callable
+        end
+
+        def type_map_cache_fetcher
+          @type_map_cache_fetcher
+        end
       end
 
       private
@@ -936,13 +968,39 @@ module ActiveRecord
         end
 
         def load_additional_types(oids = nil)
+          if oids.nil? && (fetcher = self.class.type_map_cache_fetcher)
+            # Cache hit: block not called, records served from cache.
+            # Cache miss: block calls fetch_type_map_data which populates type_map
+            #   incrementally; run() below becomes a no-op since all OIDs are already
+            #   registered.
+            records = fetcher.call(self) { fetch_type_map_data }
+            OID::TypeMapInitializer.new(type_map).run(records)
+          else
+            initializer = OID::TypeMapInitializer.new(type_map)
+            load_types_queries(initializer, oids) do |query|
+              intent = internal_build_intent(query, "SCHEMA", [], allow_retry: true, materialize_transactions: false)
+              intent.execute!
+              initializer.run(intent.raw_result)
+            end
+          end
+        end
+
+        def fetch_type_map_data
+          # Runs the 3 pg_type queries and returns all rows as Array<Hash>.
+          # Each batch is also run through the initializer incrementally so that
+          # the third query's WHERE clause (typelem IN ...) reflects OIDs registered
+          # by the first two passes. The returned array is suitable for caching and
+          # later replaying via TypeMapInitializer#run.
+          all_records = []
           initializer = OID::TypeMapInitializer.new(type_map)
-          load_types_queries(initializer, oids) do |query|
+          load_types_queries(initializer, nil) do |query|
             intent = internal_build_intent(query, "SCHEMA", [], allow_retry: true, materialize_transactions: false)
             intent.execute!
-            records = intent.raw_result
-            initializer.run(records)
+            rows = intent.raw_result.to_a  # materialize PG::Result to plain Array<Hash>
+            all_records.concat(rows)
+            initializer.run(rows)
           end
+          all_records
         end
 
         def load_types_queries(initializer, oids)
